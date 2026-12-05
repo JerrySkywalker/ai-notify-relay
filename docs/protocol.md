@@ -53,3 +53,23 @@ Relay orchestrates wakeups to registered devices upon receiving new events.
 - To revoke push wakeups, call `POST /v1/devices/unregister` with `{"token": "..."}`.
 - Wakeup payload design: Push payloads contain only lightweight synchronization pointers (`event_id`, `seq`, `stream_id`). Full content is never relayed over untrusted third-party push channels; the client pulls full event details and message bodies directly from the self-hosted Relay over authenticated GET.
 - If push fails or is delayed (e.g. Doze, network partition, token invalidation), clients recover automatically through the unified incremental pull protocol when foregrounded or reconnected.
+
+## Relay management
+
+`GET /readyz` reports `200` if the initialized storage is accessible and `503` otherwise. Monitor provider and retention status through the authenticated settings endpoint.
+
+Issue a dedicated management bearer with `ai-notify-relay settings admin-issue <name>` on the server. Send the bearer in `Authorization` over HTTPS. Its 90-day grant can be listed and revoked locally. Writer, reader, enrolled device and invitation administrator credentials are refused on these routes.
+
+| Request | Result |
+| --- | --- |
+| `GET /v1/admin/settings` | Current policy and revision, logical event bytes, database and WAL sizes, pending and failed delivery counts, oldest pending submission, and the last scheduled cleanup. |
+| `POST /v1/admin/settings/preview` | Return the counts and bytes the proposed policy would select. |
+| `PUT /v1/admin/settings` | Publish a replacement policy under the specified revision and return its current revision. |
+| `GET /v1/admin/devices` | Enrolled device IDs, names, roles and expiration times. |
+| `POST /v1/admin/devices/{id}/revoke` | Revoke the device and remove its push registrations and associated delivery records. |
+
+Both preview and update use `{"expected_revision":3,"policy":{"body_mode":"summary","max_body_bytes":8192,"keep_days":30,"max_events":10000,"max_event_bytes":134217728,"delivery_days":14},"confirm_cleanup":false}`. Optional limits with JSON `null` are disabled. An update returns `409` if another update has changed the revision, `400` for values outside the accepted ranges, and `428` if the current selection includes deletions and explicit confirmation is missing. The preview reflects the database as of the request. The body mode affects subsequent writes.
+
+New event feed responses include `retained_from_seq`, the inclusive lower bound for retaining cached events in the current stream. When the stream is empty, clients can evict entries below the next possible sequence. When an individual incoming event would exceed the entire payload budget, it is rejected with `413` and retained events stay available.
+
+An enrolled device can request `POST /v1/enrollment/renew` using its own device bearer. A device that is still active can extend its expiry during the final 14 days. An expired or revoked bearer receives `401` and needs a new invitation.

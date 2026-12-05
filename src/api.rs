@@ -17,7 +17,9 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
+use crate::enrollment;
 use crate::mailbox::{self, Action, Applied, MailState};
+use crate::policy;
 use crate::store::{Event, EventSummary, Insert, Store};
 
 #[derive(Clone)]
@@ -65,6 +67,7 @@ pub struct Auth {
     readers: Vec<[u8; 32]>,
     inboxes: Vec<[u8; 32]>,
     writers: HashMap<String, Vec<[u8; 32]>>,
+    enroll_admin: Option<[u8; 32]>,
 }
 
 fn split_tokens(raw: &str) -> Vec<&str> {
@@ -140,6 +143,7 @@ impl Auth {
             readers,
             inboxes,
             writers: devices,
+            enroll_admin: None,
         })
     }
 
@@ -174,6 +178,57 @@ impl Auth {
             })
             .ok_or_else(ApiError::unauthorized)
     }
+
+    pub fn with_enrollment_admin(mut self, token: Option<&str>) -> Result<Self, &'static str> {
+        if let Some(token) = token {
+            let value = hash(token);
+            if !valid_token(token)
+                || self.readers.contains(&value)
+                || self.inboxes.contains(&value)
+                || self.writers.values().any(|tokens| tokens.contains(&value))
+            {
+                return Err("configure a distinct enrollment admin token");
+            }
+            self.enroll_admin = Some(value);
+        }
+        Ok(self)
+    }
+
+    fn enrollment_admin(&self, headers: &HeaderMap) -> Result<(), ApiError> {
+        let expected = self.enroll_admin.ok_or(ApiError(
+            StatusCode::NOT_FOUND,
+            "device enrollment is disabled",
+        ))?;
+        if bool::from(expected.ct_eq(&bearer(headers)?)) {
+            Ok(())
+        } else {
+            Err(ApiError::unauthorized())
+        }
+    }
+
+    fn read_access(&self, store: &Store, headers: &HeaderMap) -> Result<ReadAccess, ApiError> {
+        if let Ok(inbox) = self.reader(headers) {
+            return Ok(ReadAccess {
+                inbox,
+                device: None,
+            });
+        }
+        if self.enroll_admin.is_none() {
+            return Err(ApiError::unauthorized());
+        }
+        let (device, inbox) = enrollment::reader(&store.db, &bearer(headers)?)
+            .map_err(ApiError::database)?
+            .ok_or_else(ApiError::unauthorized)?;
+        Ok(ReadAccess {
+            inbox,
+            device: Some(device),
+        })
+    }
+}
+
+struct ReadAccess {
+    inbox: bool,
+    device: Option<String>,
 }
 
 fn valid_token(token: &str) -> bool {
@@ -197,8 +252,10 @@ fn bearer(headers: &HeaderMap) -> Result<[u8; 32], ApiError> {
 pub fn router(state: State) -> Router {
     Router::new()
         .route("/healthz", get(|| async { Json(json!({"ok": true})) }))
+        .route("/readyz", get(relay_ready))
         .route("/v1/writer/status", get(writer_status))
         .route("/v1/events", post(create_event).get(events))
+        .route("/v1/events/silent", post(create_silent_event))
         .route("/v1/events/{id}", get(event_detail))
         .route("/v1/inbox/changes", get(inbox_changes))
         .route("/v1/inbox/actions", post(inbox_action))
@@ -206,8 +263,207 @@ pub fn router(state: State) -> Router {
         .route("/v1/devices/unregister", post(unregister_device))
         .route("/v1/devices", get(list_devices))
         .route("/v1/push/deliveries", get(push_deliveries))
+        .route("/v1/enrollment/invitations", post(create_invitation))
+        .route("/v1/enrollment/redeem", post(redeem_invitation))
+        .route("/v1/enrollment/renew", post(renew_device))
+        .route("/v1/enrollment/devices", get(enrolled_devices))
+        .route("/v1/enrollment/devices/{id}/revoke", post(revoke_device))
+        .route(
+            "/v1/admin/settings",
+            get(admin_settings).put(save_admin_settings),
+        )
+        .route("/v1/admin/settings/preview", post(preview_admin_settings))
+        .route("/v1/admin/devices", get(admin_devices))
+        .route("/v1/admin/devices/{id}/revoke", post(admin_revoke_device))
         .layer(DefaultBodyLimit::max(820 * 1024))
         .with_state(state)
+}
+
+async fn relay_ready(AxumState(state): AxumState<State>) -> StatusCode {
+    let ok = state
+        .store()
+        .ok()
+        .and_then(|store| policy::load(&store.db).ok())
+        .is_some();
+    if ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
+fn settings_admin(store: &Store, headers: &HeaderMap) -> Result<String, ApiError> {
+    policy::authorize(&store.db, &bearer(headers)?)
+        .map_err(ApiError::database)?
+        .ok_or_else(ApiError::unauthorized)
+}
+
+async fn admin_devices(
+    AxumState(state): AxumState<State>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let store = state.store()?;
+    settings_admin(&store, &headers)?;
+    Ok(private_response(
+        enrollment::devices(&store.db).map_err(ApiError::database)?,
+    ))
+}
+
+async fn admin_revoke_device(
+    AxumState(state): AxumState<State>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    let store = state.store()?;
+    settings_admin(&store, &headers)?;
+    let revoked = enrollment::revoke(&store.db, id).map_err(ApiError::database)?;
+    Ok(private_response(json!({"revoked": revoked})))
+}
+
+async fn admin_settings(
+    AxumState(state): AxumState<State>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let store = state.store()?;
+    settings_admin(&store, &headers)?;
+    Ok(private_response(
+        policy::status(&store.db).map_err(ApiError::database)?,
+    ))
+}
+
+async fn preview_admin_settings(
+    AxumState(state): AxumState<State>,
+    headers: HeaderMap,
+    Json(update): Json<policy::Update>,
+) -> Result<impl IntoResponse, ApiError> {
+    let store = state.store()?;
+    settings_admin(&store, &headers)?;
+    if !update.policy.validate() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "invalid retention policy",
+        ));
+    }
+    let current = policy::load(&store.db).map_err(ApiError::database)?;
+    if current.revision != update.expected_revision {
+        return Err(ApiError(StatusCode::CONFLICT, "settings revision changed"));
+    }
+    Ok(private_response(
+        policy::preview(&store.db, &update.policy).map_err(ApiError::database)?,
+    ))
+}
+
+async fn save_admin_settings(
+    AxumState(state): AxumState<State>,
+    headers: HeaderMap,
+    Json(update): Json<policy::Update>,
+) -> Result<impl IntoResponse, ApiError> {
+    let store = state.store()?;
+    let admin = bearer(&headers)?;
+    let result = policy::save(&store.db, update, Some(&admin)).map_err(|err| match err {
+        policy::SaveError::Unauthorized => ApiError::unauthorized(),
+        policy::SaveError::Invalid => ApiError(StatusCode::BAD_REQUEST, "invalid retention policy"),
+        policy::SaveError::Stale => ApiError(StatusCode::CONFLICT, "settings revision changed"),
+        policy::SaveError::Confirmation => ApiError(
+            StatusCode::PRECONDITION_REQUIRED,
+            "cleanup confirmation required",
+        ),
+        policy::SaveError::Database(err) => ApiError::database(err),
+    })?;
+    Ok(private_response(result))
+}
+
+#[derive(Deserialize)]
+struct InvitationInput {
+    #[serde(default)]
+    role: enrollment::Role,
+}
+
+#[derive(Deserialize)]
+struct Redemption {
+    code: String,
+    name: String,
+}
+
+fn private_response<T: Serialize>(value: T) -> impl IntoResponse {
+    ([(header::CACHE_CONTROL, "no-store")], Json(value))
+}
+
+async fn create_invitation(
+    AxumState(state): AxumState<State>,
+    headers: HeaderMap,
+    Json(request): Json<InvitationInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    state.0.auth.enrollment_admin(&headers)?;
+    let invitation = enrollment::create(&state.store()?.db, request.role)
+        .map_err(ApiError::database)?
+        .ok_or(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many outstanding invitations",
+        ))?;
+    Ok(private_response(invitation))
+}
+
+async fn redeem_invitation(
+    AxumState(state): AxumState<State>,
+    Json(redemption): Json<Redemption>,
+) -> Result<impl IntoResponse, ApiError> {
+    if state.0.auth.enroll_admin.is_none() {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "device enrollment is disabled",
+        ));
+    }
+    let name = redemption.name.trim();
+    if redemption.code.len() != 64
+        || !redemption.code.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || name.is_empty()
+        || name.len() > 128
+        || name.chars().any(char::is_control)
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "invalid enrollment request",
+        ));
+    }
+    let enrolled = enrollment::redeem(&state.store()?.db, &redemption.code, name)
+        .map_err(ApiError::database)?
+        .ok_or(ApiError(StatusCode::GONE, "invitation unavailable"))?;
+    Ok(private_response(enrolled))
+}
+
+async fn enrolled_devices(
+    AxumState(state): AxumState<State>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    state.0.auth.enrollment_admin(&headers)?;
+    Ok(private_response(
+        enrollment::devices(&state.store()?.db).map_err(ApiError::database)?,
+    ))
+}
+
+async fn renew_device(
+    AxumState(state): AxumState<State>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    if state.0.auth.enroll_admin.is_none() {
+        return Err(ApiError::unauthorized());
+    }
+    let store = state.store()?;
+    let expires = enrollment::renew(&store.db, &bearer(&headers)?)
+        .map_err(ApiError::database)?
+        .ok_or_else(ApiError::unauthorized)?;
+    Ok(private_response(json!({"expires_at_ms": expires})))
+}
+
+async fn revoke_device(
+    AxumState(state): AxumState<State>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    state.0.auth.enrollment_admin(&headers)?;
+    let revoked = enrollment::revoke(&state.store()?.db, id).map_err(ApiError::database)?;
+    Ok(private_response(json!({"revoked": revoked})))
 }
 
 async fn writer_status(
@@ -223,23 +479,47 @@ async fn create_event(
     headers: HeaderMap,
     Json(event): Json<Event>,
 ) -> Result<impl IntoResponse, ApiError> {
+    accept_event(state, headers, event, false)
+}
+
+async fn create_silent_event(
+    AxumState(state): AxumState<State>,
+    headers: HeaderMap,
+    Json(event): Json<Event>,
+) -> Result<impl IntoResponse, ApiError> {
+    accept_event(state, headers, event, true)
+}
+
+fn accept_event(
+    state: State,
+    headers: HeaderMap,
+    mut event: Event,
+    silent: bool,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let device = state.0.auth.writer(&headers)?;
-    if !event.valid() {
+    if !event.valid() || (event.silent && !silent) {
         return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, "invalid event"));
     }
+    event.silent = silent;
     let result = state
         .store()?
         .insert(device, &event)
         .map_err(ApiError::database)?;
     let (status, seq) = match result {
         Insert::New(seq) => {
-            if let Some(ref tx) = state.0.fcm_notifier {
+            if !silent && let Some(ref tx) = state.0.fcm_notifier {
                 let _ = tx.try_send(());
             }
             (StatusCode::CREATED, seq)
         }
         Insert::Existing(seq) => (StatusCode::OK, seq),
         Insert::Conflict => return Err(ApiError(StatusCode::CONFLICT, "event ID already in use")),
+        Insert::PayloadBudget => {
+            return Err(ApiError(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "event exceeds stored payload budget",
+            ));
+        }
     };
     Ok((status, Json(json!({"id": event.id, "seq": seq}))))
 }
@@ -251,6 +531,8 @@ struct Page {
     limit: Option<i64>,
     stream_id: Option<String>,
     cursor_event_id: Option<Uuid>,
+    #[serde(default)]
+    include_silent: bool,
 }
 
 impl Page {
@@ -271,6 +553,7 @@ struct Feed {
     next_cursor: i64,
     stream_id: String,
     reset_cursor: bool,
+    retained_from_seq: i64,
 }
 
 async fn events(
@@ -278,25 +561,29 @@ async fn events(
     headers: HeaderMap,
     Query(page): Query<Page>,
 ) -> Result<Json<Feed>, ApiError> {
-    state.0.auth.reader(&headers)?;
     let limit = page.limit.unwrap_or(50);
     if page.after < 0 || !(1..=100).contains(&limit) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid cursor or limit"));
     }
     let store = state.store()?;
+    state.0.auth.read_access(&store, &headers)?;
     let reset_cursor = page
         .reset_event_cursor(&store)
         .map_err(ApiError::database)?;
     let after = if reset_cursor { 0 } else { page.after };
-    let entries = store.events(after, limit).map_err(ApiError::database)?;
+    let entries = store
+        .summaries(after, limit, page.include_silent)
+        .map_err(ApiError::database)?;
     let stream_id = store.stream_id().to_owned();
+    let retained_from_seq = store.retained_from_seq().map_err(ApiError::database)?;
     drop(store);
     let next_cursor = entries.last().map_or(after, |entry| entry.seq);
     Ok(Json(Feed {
-        events: entries.iter().map(|entry| entry.summary()).collect(),
+        events: entries,
         next_cursor,
         stream_id,
         reset_cursor,
+        retained_from_seq,
     }))
 }
 
@@ -308,16 +595,24 @@ struct Detail {
     message: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct DetailOptions {
+    #[serde(default)]
+    include_silent: bool,
+}
+
 async fn event_detail(
     AxumState(state): AxumState<State>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
+    Query(options): Query<DetailOptions>,
 ) -> Result<Json<Detail>, ApiError> {
-    state.0.auth.reader(&headers)?;
-    let entry = state
-        .store()?
+    let store = state.store()?;
+    state.0.auth.read_access(&store, &headers)?;
+    let entry = store
         .event(id)
         .map_err(ApiError::database)?
+        .filter(|entry| options.include_silent || !entry.event.silent)
         .ok_or(ApiError(StatusCode::NOT_FOUND, "event not found"))?;
     Ok(Json(Detail {
         summary: entry.summary(),
@@ -338,13 +633,13 @@ async fn inbox_changes(
     headers: HeaderMap,
     Query(page): Query<Page>,
 ) -> Result<Json<Changes>, ApiError> {
-    let can_write = state.0.auth.reader(&headers)?;
+    let store = state.store()?;
+    let can_write = state.0.auth.read_access(&store, &headers)?.inbox;
     let limit = page.limit.unwrap_or(50);
     if page.after < 0 || !(1..=100).contains(&limit) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid cursor or limit"));
     }
-    let changes =
-        mailbox::changes(&state.store()?.db, page.after, limit).map_err(ApiError::database)?;
+    let changes = mailbox::changes(&store.db, page.after, limit).map_err(ApiError::database)?;
     let next_cursor = changes.last().map_or(page.after, |entry| entry.seq);
     Ok(Json(Changes {
         changes,
@@ -358,7 +653,8 @@ async fn inbox_action(
     headers: HeaderMap,
     Json(action): Json<Action>,
 ) -> Result<Json<MailState>, ApiError> {
-    if !state.0.auth.reader(&headers)? {
+    let mut store = state.store()?;
+    if !state.0.auth.read_access(&store, &headers)?.inbox {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
             "inbox write access required",
@@ -370,7 +666,7 @@ async fn inbox_action(
             "invalid inbox action",
         ));
     }
-    match mailbox::apply(&mut state.store()?.db, &action).map_err(ApiError::database)? {
+    match mailbox::apply(&mut store.db, &action).map_err(ApiError::database)? {
         Applied::State(state) => Ok(Json(state)),
         Applied::Missing => Err(ApiError(StatusCode::NOT_FOUND, "event not found")),
         Applied::Conflict => Err(ApiError(StatusCode::CONFLICT, "action ID already in use")),
@@ -404,13 +700,17 @@ async fn register_device(
     headers: HeaderMap,
     Json(body): Json<RegisterDevice>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let is_inbox = state.0.auth.reader(&headers)?;
-    let device_id = if is_inbox { "inbox" } else { "reader" };
+    let store = state.store()?;
+    let access = state.0.auth.read_access(&store, &headers)?;
+    let device_id =
+        access
+            .device
+            .as_deref()
+            .unwrap_or(if access.inbox { "inbox" } else { "reader" });
     if body.token.trim().is_empty() || body.token.len() > 4096 {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid push token"));
     }
-    state
-        .store()?
+    let registered = store
         .register_device(
             device_id,
             body.token.trim(),
@@ -418,6 +718,12 @@ async fn register_device(
             &body.app_id,
         )
         .map_err(ApiError::database)?;
+    if !registered {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "push token already registered",
+        ));
+    }
     Ok((StatusCode::OK, Json(json!({"ok": true}))))
 }
 
@@ -426,11 +732,19 @@ async fn unregister_device(
     headers: HeaderMap,
     Json(body): Json<UnregisterDevice>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = state.0.auth.reader(&headers)?;
-    let removed = state
-        .store()?
-        .unregister_device(body.token.trim())
-        .map_err(ApiError::database)?;
+    let store = state.store()?;
+    let access = state.0.auth.read_access(&store, &headers)?;
+    let removed = match access.device {
+        Some(device) => store
+            .db
+            .execute(
+                "DELETE FROM push_devices WHERE device_id = ?1 AND token = ?2",
+                rusqlite::params![device, body.token.trim()],
+            )
+            .map(|count| count > 0),
+        None => store.unregister_device(body.token.trim()),
+    }
+    .map_err(ApiError::database)?;
     Ok((
         StatusCode::OK,
         Json(json!({"ok": true, "removed": removed})),
@@ -494,6 +808,7 @@ mod tests {
             limit: None,
             stream_id: Some(store.stream_id().to_owned()),
             cursor_event_id: None,
+            include_silent: false,
         };
         assert!(!page.reset_event_cursor(&store).unwrap());
         page.stream_id = Some("another-stream".into());
@@ -533,12 +848,12 @@ mod tests {
         };
 
         // Readers: both accepted
-        assert_eq!(auth.reader(&header_for(r1)).unwrap(), false);
-        assert_eq!(auth.reader(&header_for(r2)).unwrap(), false);
+        assert!(!auth.reader(&header_for(r1)).unwrap());
+        assert!(!auth.reader(&header_for(r2)).unwrap());
 
         // Inboxes: both accepted as inbox (true)
-        assert_eq!(auth.reader(&header_for(i1)).unwrap(), true);
-        assert_eq!(auth.reader(&header_for(i2)).unwrap(), true);
+        assert!(auth.reader(&header_for(i1)).unwrap());
+        assert!(auth.reader(&header_for(i2)).unwrap());
 
         // Writers: both accepted
         assert_eq!(auth.writer(&header_for(w1)).unwrap(), "device-1");
@@ -565,8 +880,8 @@ mod tests {
         assert!(final_auth.writer(&header_for(w1)).is_err());
 
         // v2 still authorized
-        assert_eq!(final_auth.reader(&header_for(r2)).unwrap(), false);
-        assert_eq!(final_auth.reader(&header_for(i2)).unwrap(), true);
+        assert!(!final_auth.reader(&header_for(r2)).unwrap());
+        assert!(final_auth.reader(&header_for(i2)).unwrap());
         assert_eq!(final_auth.writer(&header_for(w2)).unwrap(), "device-1");
     }
 }

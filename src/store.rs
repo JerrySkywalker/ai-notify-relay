@@ -3,9 +3,12 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+use crate::policy;
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Frontend {
@@ -37,6 +40,8 @@ pub struct Event {
     pub message: Option<String>,
     #[serde(default)]
     pub message_truncated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub silent: bool,
 }
 
 impl Event {
@@ -119,7 +124,7 @@ pub struct PendingDelivery {
     pub retry_count: i64,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct EventSummary {
     pub seq: i64,
     pub id: Uuid,
@@ -135,23 +140,32 @@ pub struct EventSummary {
     pub session_id: Option<String>,
     pub preview: Option<String>,
     pub message_truncated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub silent: bool,
 }
 
 impl StoredEvent {
     pub fn summary(&self) -> EventSummary {
+        self.event
+            .summary(self.seq, &self.device_id, self.received_at_ms)
+    }
+}
+
+impl Event {
+    fn summary(&self, seq: i64, device_id: &str, received_at_ms: i64) -> EventSummary {
         EventSummary {
-            seq: self.seq,
-            id: self.event.id,
-            device_id: self.device_id.clone(),
-            device_name: self.event.device_name.clone(),
-            tool: self.event.tool.clone(),
-            frontend: self.event.frontend.clone(),
-            kind: self.event.kind.clone(),
-            project: self.event.project.clone(),
-            occurred_at_ms: self.event.occurred_at_ms,
-            received_at_ms: self.received_at_ms,
-            session_id: self.event.session_id.clone(),
-            preview: self.event.message.as_ref().map(|body| {
+            seq,
+            id: self.id,
+            device_id: device_id.to_owned(),
+            device_name: self.device_name.clone(),
+            tool: self.tool.clone(),
+            frontend: self.frontend.clone(),
+            kind: self.kind.clone(),
+            project: self.project.clone(),
+            occurred_at_ms: self.occurred_at_ms,
+            received_at_ms,
+            session_id: self.session_id.clone(),
+            preview: self.message.as_ref().map(|body| {
                 let mut chars = body.chars();
                 let mut preview: String = chars.by_ref().take(240).collect();
                 if chars.next().is_some() {
@@ -159,7 +173,8 @@ impl StoredEvent {
                 }
                 preview
             }),
-            message_truncated: self.event.message_truncated,
+            message_truncated: self.message_truncated,
+            silent: self.silent,
         }
     }
 }
@@ -173,6 +188,7 @@ pub enum Insert {
     New(i64),
     Existing(i64),
     Conflict,
+    PayloadBudget,
 }
 
 impl Store {
@@ -185,7 +201,8 @@ impl Store {
                 id TEXT NOT NULL UNIQUE,
                 device_id TEXT NOT NULL,
                 received_at_ms INTEGER NOT NULL,
-                event_json TEXT NOT NULL
+                event_json TEXT NOT NULL,
+                silent INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS relay_metadata (
                 name TEXT PRIMARY KEY NOT NULL,
@@ -193,6 +210,10 @@ impl Store {
             );
             INSERT INTO relay_metadata(name, value) VALUES ('stream_id', lower(hex(randomblob(16))))
                 ON CONFLICT(name) DO NOTHING;
+            CREATE TABLE IF NOT EXISTS event_summaries (
+                seq INTEGER PRIMARY KEY,
+                summary_json TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS push_devices (
                 token TEXT PRIMARY KEY NOT NULL,
                 device_id TEXT NOT NULL,
@@ -213,13 +234,43 @@ impl Store {
                 gateway_id TEXT
             );",
         )?;
+        let migration = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
+        let has_silent: bool = migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name='silent')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_silent {
+            migration.execute(
+                "ALTER TABLE events ADD COLUMN silent INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        migration.commit()?;
         let _ = db.execute("ALTER TABLE push_deliveries ADD COLUMN channel TEXT NOT NULL DEFAULT 'local_simulation'", []);
         let _ = db.execute(
             "ALTER TABLE push_deliveries ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0",
             [],
         );
         let _ = db.execute("ALTER TABLE push_deliveries ADD COLUMN gateway_id TEXT", []);
+        let _ = db.execute(
+            "ALTER TABLE push_deliveries ADD COLUMN next_attempt_at_ms INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = db.execute(
+            "ALTER TABLE push_deliveries ADD COLUMN enqueued_at_ms INTEGER",
+            [],
+        );
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS push_pending_provider ON push_deliveries(id)
+                WHERE channel = 'provider' AND status = 'pending';
+             CREATE INDEX IF NOT EXISTS push_pending_due ON push_deliveries(next_attempt_at_ms, id)
+                WHERE channel = 'provider' AND status = 'pending';
+             CREATE INDEX IF NOT EXISTS push_deliveries_event ON push_deliveries(event_id);",
+        )?;
         crate::mailbox::migrate(&db)?;
+        crate::enrollment::migrate(&db)?;
+        policy::migrate(&db)?;
         let stream_id = db.query_row(
             "SELECT value FROM relay_metadata WHERE name = 'stream_id'",
             [],
@@ -241,35 +292,99 @@ impl Store {
     }
 
     pub fn insert(&self, device_id: &str, event: &Event) -> rusqlite::Result<Insert> {
-        let json = serde_json::to_string(event)
+        let original = serde_json::to_string(event)
             .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
         let id = event.id.to_string();
+        let fingerprint: [u8; 32] = Sha256::digest(original.as_bytes()).into();
         let received = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        let changed = self.db.execute(
-            "INSERT INTO events(id, device_id, received_at_ms, event_json)
-             VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO NOTHING",
-            params![id, device_id, received as i64, json],
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let previous: Option<(i64, bool)> = tx
+            .query_row(
+                "SELECT e.seq, e.device_id=?2 AND
+               CASE WHEN f.digest IS NULL THEN e.event_json=?3 ELSE f.digest=?4 END
+             FROM events e LEFT JOIN event_fingerprints f USING(seq) WHERE e.id=?1",
+                params![id, device_id, original, fingerprint],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((seq, identical)) = previous {
+            return Ok(if identical {
+                Insert::Existing(seq)
+            } else {
+                Insert::Conflict
+            });
+        }
+        let policy = policy::load(&tx)?.policy;
+        let mut event = event.clone();
+        policy.apply_body(&mut event);
+        let json = serde_json::to_string(&event)
+            .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+        if policy
+            .max_event_bytes
+            .is_some_and(|limit| json.len() as i64 > limit)
+        {
+            return Ok(Insert::PayloadBudget);
+        }
+        let changed = tx.execute(
+            "INSERT INTO events(id, device_id, received_at_ms, event_json, silent)
+             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(id) DO NOTHING",
+            params![id, device_id, received as i64, json, event.silent],
         )?;
         if changed == 1 {
-            let rowid = self.db.last_insert_rowid();
-            let _ = self.record_push_deliveries(event.id);
+            let rowid = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO event_fingerprints(seq,digest) VALUES (?1,?2)",
+                params![rowid, fingerprint],
+            )?;
+            let summary = event.summary(rowid, device_id, received as i64);
+            let summary = serde_json::to_string(&summary)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            tx.execute(
+                "INSERT OR REPLACE INTO event_summaries(seq, summary_json) VALUES (?1, ?2)",
+                params![rowid, summary],
+            )?;
+            if !event.silent {
+                tx.execute(
+                    "INSERT INTO push_deliveries(event_id, token, channel, status, attempted_at_ms, retry_count, enqueued_at_ms)
+                 SELECT ?1, token,
+                        CASE WHEN device_type IN ('fcm', 'apns', 'provider') THEN 'provider' ELSE 'local_simulation' END,
+                        CASE WHEN device_type IN ('fcm', 'apns', 'provider') THEN 'pending' ELSE 'dispatched' END,
+                        ?2, 0, ?2 FROM push_devices p WHERE p.device_id IN ('reader', 'inbox')
+                        OR NOT EXISTS (SELECT 1 FROM enrolled_devices d WHERE d.id = p.device_id AND d.expires <= ?2)",
+                    params![id, received as i64],
+                )?;
+            }
+            if let Some(limit) = policy.max_event_bytes
+                && policy::bytes(&tx)? > limit
+            {
+                policy::selection(
+                    &tx,
+                    policy.keep_days.map(policy::cutoff),
+                    policy.max_events,
+                    Some(limit),
+                    None,
+                    true,
+                )?;
+            }
+            tx.commit()?;
             return Ok(Insert::New(rowid));
         }
-        let (seq, identical) = self.db.query_row(
-            "SELECT seq, (device_id = ?2 AND event_json = ?3) FROM events WHERE id = ?1",
-            params![id, device_id, json],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        Ok(if identical {
-            Insert::Existing(seq)
-        } else {
-            Insert::Conflict
-        })
+        Ok(Insert::Conflict)
     }
 
+    pub fn retained_from_seq(&self) -> rusqlite::Result<i64> {
+        self.db.query_row(
+            "SELECT COALESCE((SELECT min(seq) FROM events),
+             (SELECT seq + 1 FROM sqlite_sequence WHERE name='events'), 1)",
+            [],
+            |row| row.get(0),
+        )
+    }
+
+    #[cfg(test)]
     pub fn events(&self, after: i64, limit: i64) -> rusqlite::Result<Vec<StoredEvent>> {
         self.db
             .prepare(
@@ -277,6 +392,34 @@ impl Store {
              FROM events WHERE seq > ?1 ORDER BY seq LIMIT ?2",
             )?
             .query_map(params![after, limit], read_event)?
+            .collect()
+    }
+
+    pub fn summaries(
+        &self,
+        after: i64,
+        limit: i64,
+        include_silent: bool,
+    ) -> rusqlite::Result<Vec<EventSummary>> {
+        self.db
+            .prepare_cached(
+                "SELECT e.seq, e.device_id, e.received_at_ms,
+                    CASE WHEN s.seq IS NULL THEN e.event_json END, s.summary_json
+             FROM events e LEFT JOIN event_summaries s ON s.seq = e.seq
+             WHERE e.seq > ?1 AND (?3 OR e.silent = 0) ORDER BY e.seq LIMIT ?2",
+            )?
+            .query_map(params![after, limit, include_silent], |row| match row
+                .get::<_, Option<String>>(4)?
+            {
+                Some(json) => serde_json::from_str(&json).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        4,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                }),
+                None => Ok(read_event(row)?.summary()),
+            })?
             .collect()
     }
 
@@ -296,22 +439,24 @@ impl Store {
         token: &str,
         device_type: &str,
         app_id: &str,
-    ) -> rusqlite::Result<()> {
+    ) -> rusqlite::Result<bool> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as i64;
-        self.db.execute(
+        let rows = self.db.execute(
             "INSERT INTO push_devices(token, device_id, device_type, app_id, created_at_ms, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?5)
              ON CONFLICT(token) DO UPDATE SET
                 device_id = excluded.device_id,
                 device_type = excluded.device_type,
                 app_id = excluded.app_id,
-                updated_at_ms = excluded.updated_at_ms",
+                updated_at_ms = excluded.updated_at_ms
+             WHERE push_devices.device_id = excluded.device_id
+                OR (push_devices.device_id IN ('reader', 'inbox') AND excluded.device_id IN ('reader', 'inbox'))",
             params![token, device_id, device_type, app_id, now],
         )?;
-        Ok(())
+        Ok(rows != 0)
     }
 
     pub fn unregister_device(&self, token: &str) -> rusqlite::Result<bool> {
@@ -339,28 +484,6 @@ impl Store {
             })
         })?;
         rows.collect()
-    }
-
-    pub fn record_push_deliveries(&self, event_id: Uuid) -> rusqlite::Result<usize> {
-        let devices = self.push_devices()?;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
-        let mut count = 0;
-        for dev in &devices {
-            let (channel, status) = match dev.device_type.as_str() {
-                "fcm" | "apns" | "provider" => ("provider", "pending"),
-                _ => ("local_simulation", "dispatched"),
-            };
-            self.db.execute(
-                "INSERT INTO push_deliveries(event_id, token, channel, status, attempted_at_ms, error, retry_count, gateway_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, 0, NULL)",
-                params![event_id.to_string(), dev.token, channel, status, now],
-            )?;
-            count += 1;
-        }
-        Ok(count)
     }
 
     #[allow(dead_code)]
@@ -414,10 +537,19 @@ impl Store {
         let mut stmt = self.db.prepare(
             "SELECT id, event_id, token, retry_count
              FROM push_deliveries
-             WHERE channel = 'provider' AND status = 'pending'
-             ORDER BY id ASC LIMIT ?1",
+             WHERE channel = 'provider' AND status = 'pending' AND next_attempt_at_ms <= ?2
+               AND NOT EXISTS (
+                 SELECT 1 FROM push_devices pd
+                 JOIN enrolled_devices ed ON ed.id = pd.device_id
+                 WHERE pd.token = push_deliveries.token AND ed.expires <= ?2
+               )
+             ORDER BY next_attempt_at_ms, id LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit], |row| {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let rows = stmt.query_map(params![limit, now], |row| {
             Ok(PendingDelivery {
                 id: row.get(0)?,
                 event_id: row.get(1)?,
@@ -446,6 +578,29 @@ impl Store {
                  retry_count = retry_count + 1
              WHERE id = ?5",
             params![status, now, error, gateway_id, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn defer_delivery(
+        &self,
+        id: i64,
+        retry_count: i64,
+        error: &str,
+        retry_after: std::time::Duration,
+    ) -> rusqlite::Result<()> {
+        if retry_count >= 7 {
+            return self.update_delivery_status(id, "failed", Some(error), None);
+        }
+        let now = policy::now();
+        let seconds = 1_i64 << retry_count.clamp(0, 6);
+        let delay_ms =
+            (seconds * 1000).max(i64::try_from(retry_after.as_millis()).unwrap_or(i64::MAX));
+        self.db.execute(
+            "UPDATE push_deliveries SET attempted_at_ms=?1, next_attempt_at_ms=?2,
+             error=?3, retry_count=retry_count+1
+             WHERE id=?4 AND status='pending'",
+            params![now, now.saturating_add(delay_ms), error, id],
         )?;
         Ok(())
     }
@@ -492,40 +647,21 @@ impl Store {
         Ok(new_id)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn prune(
         &self,
         older_than_ms: Option<i64>,
         keep_last: Option<i64>,
     ) -> rusqlite::Result<usize> {
-        let mut count = 0;
-        if let Some(older) = older_than_ms {
-            self.db.execute(
-                "DELETE FROM push_deliveries WHERE event_id IN (SELECT id FROM events WHERE received_at_ms < ?1)",
-                params![older],
-            )?;
-            count += self.db.execute(
-                "DELETE FROM events WHERE received_at_ms < ?1",
-                params![older],
-            )?;
-        }
-        if let Some(keep) = keep_last {
-            self.db.execute(
-                "DELETE FROM push_deliveries WHERE event_id IN (
-                    SELECT id FROM events WHERE seq NOT IN (
-                        SELECT seq FROM events ORDER BY seq DESC LIMIT ?1
-                    )
-                )",
-                params![keep],
-            )?;
-            count += self.db.execute(
-                "DELETE FROM events WHERE seq NOT IN (
-                    SELECT seq FROM events ORDER BY seq DESC LIMIT ?1
-                )",
-                params![keep],
-            )?;
-        }
-        Ok(count)
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let count = policy::selection(&tx, older_than_ms, keep_last, None, None, true)?.events;
+        tx.commit()?;
+        Ok(count as usize)
+    }
+
+    pub fn compact(&self) -> rusqlite::Result<()> {
+        self.db
+            .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
     }
 }
 
@@ -563,6 +699,7 @@ mod tests {
             turn_id: None,
             message: Some(message.clone()),
             message_truncated: false,
+            silent: false,
         };
         assert!(event.valid());
         assert!(matches!(db.insert("win", &event).unwrap(), Insert::New(1)));
@@ -628,6 +765,7 @@ mod tests {
             turn_id: None,
             message: Some("hello".into()),
             message_truncated: false,
+            silent: false,
         };
         assert!(matches!(db.insert("win", &event).unwrap(), Insert::New(1)));
         let deliveries = db.push_deliveries(10).unwrap();
@@ -642,6 +780,27 @@ mod tests {
         assert!(!deliveries_json.contains("token-1"));
         assert!(!deliveries_json.contains("\"token\""));
         assert!(deliveries_json.contains("\"channel\":\"local_simulation\""));
+
+        let silent = Event {
+            id: Uuid::new_v4(),
+            silent: true,
+            ..event.clone()
+        };
+        assert!(matches!(db.insert("win", &silent).unwrap(), Insert::New(2)));
+        assert!(matches!(
+            db.insert("win", &silent).unwrap(),
+            Insert::Existing(2)
+        ));
+        assert_eq!(
+            db.summaries(0, 10, false)
+                .unwrap()
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            [event.id]
+        );
+        assert!(db.summaries(1, 10, true).unwrap().first().unwrap().silent);
+        assert_eq!(db.push_deliveries(10).unwrap().len(), 1);
 
         // Record a provider delivery
         db.record_provider_delivery(event.id, "provider-token-999", "received", None)
@@ -680,6 +839,7 @@ mod tests {
             turn_id: None,
             message: Some("hello".into()),
             message_truncated: false,
+            silent: false,
         };
         db.insert("win", &event).unwrap();
         let deliveries = db.push_deliveries(10).unwrap();
@@ -718,6 +878,7 @@ mod tests {
                 turn_id: None,
                 message: Some(format!("msg-{}", i)),
                 message_truncated: false,
+                silent: false,
             };
             assert!(matches!(db.insert("win", &event).unwrap(), Insert::New(_)));
         }

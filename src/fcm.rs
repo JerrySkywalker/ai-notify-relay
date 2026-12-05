@@ -3,7 +3,7 @@ use gcp_auth::{CustomServiceAccount, TokenProvider};
 use std::env;
 use std::fs;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::{OnceCell, mpsc};
 
 const FCM_SCOPE: &str = "https://www.googleapis.com/auth/firebase.messaging";
@@ -18,7 +18,7 @@ pub struct FcmConfig {
 
 impl FcmConfig {
     pub fn from_env() -> Self {
-        let mut project_id = env::var("AINOTIFY_FCM_PROJECT")
+        let project_id = env::var("AINOTIFY_FCM_PROJECT")
             .ok()
             .or_else(|| env::var("FCM_PROJECT_ID").ok());
 
@@ -38,17 +38,12 @@ impl FcmConfig {
             .then(|| env::var("AINOTIFY_FCM_CREDENTIALS_FILE").ok())
             .flatten();
 
-        if project_id.is_none() {
-            if let Some(path) = standard_adc_file.as_ref().or(credentials_file.as_ref()) {
-                if let Ok(content) = fs::read_to_string(path) {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
-                        if let Some(p) = v.get("project_id").and_then(|s| s.as_str()) {
-                            project_id = Some(p.to_string());
-                        }
-                    }
-                }
-            }
-        }
+        let project_id = project_id.or_else(|| {
+            let path = standard_adc_file.as_ref().or(credentials_file.as_ref())?;
+            let content = fs::read_to_string(path).ok()?;
+            let document: serde_json::Value = serde_json::from_str(&content).ok()?;
+            document.get("project_id")?.as_str().map(str::to_owned)
+        });
 
         Self {
             project_id,
@@ -94,10 +89,19 @@ impl FcmConfig {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FcmDeliveryResult {
-    Accepted { gateway_id: String },
-    TemporaryFailure { error: String, status_code: u16 },
-    InvalidToken { reason: String },
-    PermanentFailure { error: String },
+    Accepted {
+        gateway_id: String,
+    },
+    TemporaryFailure {
+        error: String,
+        retry_after: Duration,
+    },
+    InvalidToken {
+        reason: String,
+    },
+    PermanentFailure {
+        error: String,
+    },
 }
 
 fn send_fcm_message(
@@ -167,14 +171,26 @@ fn send_fcm_message(
                 || status == 503
                 || status == 504
             {
+                let minimum = if status == 429 {
+                    Duration::from_secs(60)
+                } else {
+                    Duration::ZERO
+                };
+                let retry_after = res
+                    .headers()
+                    .get("Retry-After")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_retry_after)
+                    .unwrap_or_default()
+                    .max(minimum);
                 Ok(FcmDeliveryResult::TemporaryFailure {
                     error: format!("FCM temporarily unavailable (HTTP {status})"),
-                    status_code: status,
+                    retry_after,
                 })
             } else if status == 401 || status == 403 {
                 Ok(FcmDeliveryResult::TemporaryFailure {
                     error: format!("FCM authorization failed (HTTP {status})"),
-                    status_code: status,
+                    retry_after: Duration::ZERO,
                 })
             } else if status == 404
                 && res
@@ -201,9 +217,21 @@ fn send_fcm_message(
         }
         Err(_) => Ok(FcmDeliveryResult::TemporaryFailure {
             error: "FCM transport unavailable".to_owned(),
-            status_code: 0,
+            retry_after: Duration::ZERO,
         }),
     }
+}
+
+fn parse_retry_after(value: &str) -> Option<Duration> {
+    value
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(Duration::from_secs)
+        .or_else(|| {
+            let date = httpdate::parse_http_date(value.trim()).ok()?;
+            Some(date.duration_since(SystemTime::now()).unwrap_or_default())
+        })
 }
 
 async fn process_pending_deliveries(
@@ -230,6 +258,7 @@ async fn process_pending_deliveries(
     let mut processed = 0;
     for item in pending {
         let id = item.id;
+        let retry_count = item.retry_count;
         let device_token = item.token.clone();
         let result = match &auth {
             Ok(token) => {
@@ -249,8 +278,8 @@ async fn process_pending_deliveries(
                 let _ = store.update_delivery_status(id, "accepted", None, Some(&gateway_id));
                 processed += 1;
             }
-            Ok(FcmDeliveryResult::TemporaryFailure { error, .. }) => {
-                let _ = store.update_delivery_status(id, "pending", Some(&error), None);
+            Ok(FcmDeliveryResult::TemporaryFailure { error, retry_after }) => {
+                let _ = store.defer_delivery(id, retry_count, &error, retry_after);
             }
             Ok(FcmDeliveryResult::InvalidToken { reason }) => {
                 let _ = store.unregister_device(&device_token);
@@ -262,7 +291,7 @@ async fn process_pending_deliveries(
                 processed += 1;
             }
             Err(err) => {
-                let _ = store.update_delivery_status(id, "pending", Some(&err), None);
+                let _ = store.defer_delivery(id, retry_count, &err, Duration::ZERO);
             }
         }
     }
@@ -419,6 +448,7 @@ mod tests {
             turn_id: None,
             message: Some("Sensitive body should never appear in FCM payload".into()),
             message_truncated: false,
+            silent: false,
         }
     }
 
@@ -430,7 +460,7 @@ mod tests {
         let account = CustomServiceAccount::from_json(
             &json!({
                 "type": "service_account",
-                "client_email": "fixture@example.invalid",
+                "client_email": "author@example.invalid",
                 "private_key": pem.as_str(),
                 "token_uri": format!("{gateway_url}/token"),
                 "project_id": "test-proj",
@@ -504,6 +534,13 @@ mod tests {
             "pending"
         );
         mock.status_mode.store(4, Ordering::SeqCst);
+        assert_eq!(process_pending_deliveries(&store, &config, &adc).await, 0);
+        store
+            .lock()
+            .unwrap()
+            .db
+            .execute("UPDATE push_deliveries SET next_attempt_at_ms=0", [])
+            .unwrap();
         assert_eq!(process_pending_deliveries(&store, &config, &adc).await, 1);
         assert_eq!(
             store.lock().unwrap().push_deliveries(1).unwrap()[0].status,
@@ -615,6 +652,20 @@ mod tests {
 
         // Round 2: Gateway recovers to 200 OK
         mock_state.status_mode.store(0, Ordering::SeqCst);
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .pending_provider_deliveries(10)
+                .unwrap()
+                .is_empty()
+        );
+        store
+            .lock()
+            .unwrap()
+            .db
+            .execute("UPDATE push_deliveries SET next_attempt_at_ms=0", [])
+            .unwrap();
         let processed2 = process_pending_deliveries(&store, &config, &OnceCell::new()).await;
         assert_eq!(processed2, 1);
         let deliveries2 = store.lock().unwrap().push_deliveries(10).unwrap();
