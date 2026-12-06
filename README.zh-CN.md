@@ -12,7 +12,7 @@
 </p>
 <p align="center"><a href="#安装与下载">安装</a> · <a href="#从采集到投递">架构</a> · <a href="#产品家族">组件</a> · <a href="#文档">文档</a> · <a href="#参与贡献">参与贡献</a> · <a href="#隐私与权限">安全</a></p>
 
-![采集器与 Windows 工作台 · HTTPS Relay · Android 收件箱 · Wear OS 客户端](https://raw.githubusercontent.com/JerrySkywalker/AINotify/main/docs/assets/brand/ai-notify-banner.zh-CN.svg)
+![采集器与桌面工作台 · HTTPS Relay · Android 收件箱 · Wear OS 客户端](https://raw.githubusercontent.com/JerrySkywalker/AINotify/main/docs/assets/brand/ai-notify-banner.zh-CN.svg)
 
 > 会话轨迹留在工作站，手机和手表可以接收通知。
 
@@ -24,7 +24,7 @@ Relay 持久化事件，并分别校验写入、读取和管理权限。设备�
 
 ```mermaid
 flowchart LR
-  A["Agent 运行时"] --> B["采集器与 Windows 工作台"]
+  A["Agent 运行时"] --> B["采集器与桌面工作台"]
   B --> C["HTTPS Relay"]
   C --> D["Android 收件箱"]
   C -.-> E["Wear OS 客户端"]
@@ -36,7 +36,7 @@ flowchart LR
 | 仓库 | 职责 |
 | --- | --- |
 | [AINotify](https://github.com/JerrySkywalker/AINotify) | 集成文档与发行入口 |
-| [ai-notify-agent](https://github.com/JerrySkywalker/ai-notify-agent) | 采集器与 Windows 工作台 |
+| [ai-notify-agent](https://github.com/JerrySkywalker/ai-notify-agent) | 跨平台采集器与桌面工作台 |
 | [ai-notify-android](https://github.com/JerrySkywalker/ai-notify-android) | Android 收件箱与 Wear OS 客户端 |
 | [ai-notify-relay](https://github.com/JerrySkywalker/ai-notify-relay) | 自托管 Relay 与事件协议 |
 
@@ -56,7 +56,8 @@ Collector 将生命周期事件归一化并写入本机轨迹。Relay 投递已�
 
 ## 平台覆盖
 
-- Windows 提供桌面工作台。Windows 和 Linux 都可运行无界面 Collector。
+- Tauri 桌面工作台面向 Windows、macOS 和 Linux。
+- v0.4.1 已验收 Windows 工作台，以及 Windows 和 Linux x86-64 的无界面 Collector。macOS 和 Linux 工作台仍待原生验收。
 - Relay 使用 SQLite 保存事件。
 - Android 项目分别生成手机应用和 Wear OS 应用。
 

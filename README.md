@@ -12,7 +12,7 @@
 </p>
 <p align="center"><a href="#installation-and-downloads">Installation</a> · <a href="#from-capture-to-delivery">Architecture</a> · <a href="#product-family">Components</a> · <a href="#documentation">Documentation</a> · <a href="#contributing">Contributing</a> · <a href="#privacy-and-permissions">Security</a></p>
 
-![Collector and Windows workbench · HTTPS Relay · Android inbox · Wear OS client](https://raw.githubusercontent.com/JerrySkywalker/AINotify/main/docs/assets/brand/ai-notify-banner.svg)
+![Collector and desktop workbench · HTTPS Relay · Android inbox · Wear OS client](https://raw.githubusercontent.com/JerrySkywalker/AINotify/main/docs/assets/brand/ai-notify-banner.svg)
 
 > The workstation keeps the trace. Your phone and watch can receive the notification.
 
@@ -24,7 +24,7 @@ Relay persists events and enforces separate writer, reader and management scopes
 
 ```mermaid
 flowchart LR
-  A["Agent runtime"] --> B["Collector and Windows workbench"]
+  A["Agent runtime"] --> B["Collector and desktop workbench"]
   B --> C["HTTPS Relay"]
   C --> D["Android inbox"]
   C -.-> E["Wear OS client"]
@@ -36,7 +36,7 @@ flowchart LR
 | Repository | Responsibility |
 | --- | --- |
 | [AINotify](https://github.com/JerrySkywalker/AINotify) | Integration documentation and releases |
-| [ai-notify-agent](https://github.com/JerrySkywalker/ai-notify-agent) | Collector and Windows workbench |
+| [ai-notify-agent](https://github.com/JerrySkywalker/ai-notify-agent) | Cross-platform Collector and desktop workbench |
 | [ai-notify-android](https://github.com/JerrySkywalker/ai-notify-android) | Android inbox and Wear OS client |
 | [ai-notify-relay](https://github.com/JerrySkywalker/ai-notify-relay) | Self-hosted Relay and event protocol |
 
@@ -56,7 +56,8 @@ Each component has its own source tree and build. The AINotify repository is the
 
 ## Platform coverage
 
-- Windows has a desktop workbench. Windows and Linux can also run the headless Collector.
+- The Tauri desktop workbench targets Windows, macOS and Linux.
+- v0.4.1 acceptance covers the Windows workbench and the headless Collector on Windows and Linux x86-64. Native macOS and Linux workbench acceptance is pending.
 - The Relay stores events in SQLite.
 - The Android project produces separate phone and Wear OS applications.
 
